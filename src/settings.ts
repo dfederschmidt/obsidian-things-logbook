@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting, moment } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, moment } from "obsidian";
 
 import type ThingsLogbookPlugin from "./index";
 
@@ -6,6 +6,10 @@ export const DEFAULT_SECTION_HEADING = "## Logbook";
 export const DEFAULT_SYNC_FREQUENCY_SECONDS = 30 * 60; // Every 30 minutes
 export const DEFAULT_TAG_PREFIX = "logbook/";
 export const DEFAULT_CANCELLED_MARK = "c";
+
+export function isSyncIntervalValid(seconds: number): boolean {
+  return Number.isInteger(seconds) && seconds > 0 && seconds <= 2_147_483;
+}
 
 export interface ISettings {
   hasAcceptedDisclaimer: boolean;
@@ -86,7 +90,10 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.options.isSyncEnabled);
         toggle.onChange(async (isSyncEnabled) => {
-          this.plugin.writeOptions({ isSyncEnabled });
+          toggle.setDisabled(true);
+          await this.plugin.setPeriodicSync(isSyncEnabled);
+          toggle.setValue(this.plugin.options.isSyncEnabled);
+          toggle.setDisabled(false);
         });
       });
   }
@@ -124,6 +131,11 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
         textfield.inputEl.type = "number";
         textfield.inputEl.onblur = (e: FocusEvent) => {
           const syncInterval = Number((<HTMLInputElement>e.target).value);
+          if (!isSyncIntervalValid(syncInterval)) {
+            new Notice("Enter a positive whole number of seconds (up to 2,147,483)");
+            textfield.setValue(String(this.plugin.options.syncInterval));
+            return;
+          }
           textfield.setValue(String(syncInterval));
           this.plugin.writeOptions({ syncInterval });
         };
@@ -186,7 +198,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
           button.setClass('mod-cta');
           button.onClick(async () => {
             button.setDisabled(true);
-            await this.plugin.syncLogbook();
+            await this.plugin.tryToSyncLogbook();
             this.display();
           });
         })
@@ -194,13 +206,13 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
           button.setButtonText('Reset sync history');
           button.setClass('mod-danger');
           button.onClick(async () => {
-            await this.plugin.writeOptions({ latestSyncTime: 0 });
+            await this.plugin.resetSyncHistory();
             this.display();
           });
         })
         .addExtraButton(component => {
           component.setIcon('lucide-info');
-          component.setTooltip('Reseting the sync history will cause Things Logbook to rewrite rewrite the Logbook to all existing daily notes.');
+          component.setTooltip("The next sync will import the full Things Logbook into daily notes.");
         });
   }
 }

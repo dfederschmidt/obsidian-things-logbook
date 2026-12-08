@@ -2,8 +2,6 @@
   "compilerOptions": {
     "baseUrl": ".",
     "allowSyntheticDefaultImports": true,
-    "inlineSourceMap": true,
-    "inlineSources": true,
     "module": "ESNext",
     "target": "esnext",
     "allowJs": true,
@@ -12,5 +10,5 @@
     "importHelpers": true,
     "lib": ["dom", "esnext"]
   },
-  "include": ["**/*.ts"]
+  "include": ["src/**/*.ts"]
 }

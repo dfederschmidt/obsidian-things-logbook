@@ -5,8 +5,6 @@ import * as path from "path";
 import { THINGS_DB_PATH_START, THINGS_DB_PATH_END } from "./constants";
 import { querySqliteDB } from "./sqlite";
 
-export const TASK_FETCH_LIMIT = 1000;
-
 export interface ISubTask {
   completed: boolean;
   title: string;
@@ -25,84 +23,88 @@ export interface ITask {
   subtasks: ISubTask[];
 }
 
-export interface ITaskRecord {
+interface TaskRow {
   uuid: string;
   title?: string;
   notes: string;
   area?: string;
   project?: string;
-  startDate: number;
-  stopDate: number;
+  startDate: string;
+  stopDate: string;
   status: string;
   tag?: string;
 }
 
-export interface IChecklistItemRecord {
-  uuid: string;
+interface ChecklistRow {
   taskId: string;
   title: string;
-  startDate: number;
-  stopDate: number;
+  stopDate: string;
 }
 
 // Info on how to find the Things db file here:
 // https://culturedcode.com/things/support/articles/2982272/
 const baseDir = THINGS_DB_PATH_START.replace("~", os.homedir());
-const dataPath = fs.readdirSync(baseDir).find((file) => file.startsWith("ThingsData")) ?? '';
-const thingsSqlitePath = path.join(baseDir, dataPath, THINGS_DB_PATH_END);
 
-export class ThingsSQLiteSyncError extends Error {}
+function getThingsSqlitePath(): string {
+  const dataPath = fs
+    .readdirSync(baseDir)
+    .find((file) => file.startsWith("ThingsData"));
 
+  if (!dataPath) {
+    throw new Error("Things database folder was not found");
+  }
+
+  return path.join(baseDir, dataPath, THINGS_DB_PATH_END);
+}
 
 const STATUS_CANCELLED = 2;
 
-export function buildTasksFromSQLRecords(
-  taskRecords: ITaskRecord[],
-  checklistRecords: IChecklistItemRecord[]
+function buildTasks(
+  taskRows: TaskRow[],
+  checklistRows: ChecklistRow[]
 ): ITask[] {
-  const tasks: Record<string, ITask> = {};
-  taskRecords.forEach(({ tag, ...task }) => {
-    const id = task.uuid;
-    const { status, title, ...other } = task;
-
-    if (tasks[id]) {
-      tasks[id].tags.push(tag);
-    } else {
-      tasks[id] = {
-        ...other,
+  const tasks = new Map<string, ITask>();
+  for (const { tag, status, title, startDate, stopDate, ...row } of taskRows) {
+    let task = tasks.get(row.uuid);
+    if (!task) {
+      const completedAt = Number(stopDate);
+      if (!row.uuid || !Number.isFinite(completedAt) || completedAt <= 0) {
+        throw new Error("Unexpected task data in the Things database");
+      }
+      task = {
+        ...row,
         cancelled: STATUS_CANCELLED === Number.parseInt(status),
         title: (title || "").trimEnd(),
+        startDate: Number(startDate),
+        stopDate: completedAt,
         subtasks: [],
-        tags: [tag],
+        tags: [],
       };
+      tasks.set(row.uuid, task);
     }
-  });
+    if (tag) task.tags.push(tag);
+  }
 
-  checklistRecords.forEach(({ taskId, title, stopDate }) => {
-    const task = tasks[taskId];
-    const subtask = {
-      completed: !!stopDate,
+  for (const { taskId, title, stopDate } of checklistRows) {
+    tasks.get(taskId)?.subtasks.push({
+      completed: Boolean(Number(stopDate)),
       title: title.trimEnd(),
-    };
+    });
+  }
 
-    // checklist item might be completed before task
-    if (task) {
-      if (task.subtasks) {
-        task.subtasks.push(subtask);
-      } else {
-        task.subtasks = [subtask];
-      }
-    }
-  });
-
-  return Object.values(tasks);
+  return [...tasks.values()];
 }
 
-async function getTasksFromThingsDb(
-  latestSyncTime: number
-): Promise<ITaskRecord[]> {
-  return querySqliteDB<ITaskRecord>(
-    thingsSqlitePath,
+export async function readThingsLogbook(
+  completedAfter: number,
+  dbPath = getThingsSqlitePath()
+): Promise<ITask[]> {
+  if (!Number.isFinite(completedAfter)) {
+    throw new Error("Invalid Things Logbook sync timestamp");
+  }
+  const completedTasks = `TMTask.trashed = 0 AND TMTask.stopDate > ${completedAfter}`;
+  const taskRows = await querySqliteDB<TaskRow>(
+    dbPath,
     `SELECT
         TMTask.uuid as uuid,
         TMTask.title as title,
@@ -123,94 +125,20 @@ async function getTasksFromThingsDb(
         ON TMTask.area = TMArea.uuid
     LEFT JOIN TMTask TMProject
         ON TMProject.uuid = TMTask.project
-    WHERE
-        TMTask.trashed = 0
-        AND TMTask.stopDate IS NOT NULL
-        AND TMTask.stopDate > ${latestSyncTime}
-    ORDER BY
-        TMTask.stopDate
-    LIMIT ${TASK_FETCH_LIMIT}
-        `
+    WHERE ${completedTasks}
+    ORDER BY TMTask.stopDate, TMTask.uuid, TMTag.title`
   );
-}
-
-async function getChecklistItemsThingsDb(
-  latestSyncTime: number
-): Promise<IChecklistItemRecord[]> {
-  return querySqliteDB<IChecklistItemRecord>(
-    thingsSqlitePath,
+  const checklistRows = await querySqliteDB<ChecklistRow>(
+    dbPath,
     `SELECT
-        task as taskId,
-        title as title,
-        stopDate as stopDate
-    FROM
-        TMChecklistItem
-    WHERE
-        stopDate > ${latestSyncTime}
-        AND title IS NOT ""
-    ORDER BY
-        stopDate
-    LIMIT ${TASK_FETCH_LIMIT}
-        `
+        item.task as taskId,
+        item.title as title,
+        item.stopDate as stopDate
+    FROM TMChecklistItem item
+    JOIN TMTask ON TMTask.uuid = item.task
+    WHERE ${completedTasks} AND item.title <> ''
+    ORDER BY item.task, item.rowid`
   );
-}
 
-export async function getTasksFromThingsLogbook(
-  latestSyncTime: number
-): Promise<ITaskRecord[]> {
-  const taskRecords: ITaskRecord[] = [];
-  let isSyncCompleted = false;
-  let stopTime = window.moment.unix(latestSyncTime).startOf("day").unix();
-
-  try {
-    while (!isSyncCompleted) {
-      console.debug("[Things Logbook] fetching tasks from sqlite db...");
-
-      const batch = await getTasksFromThingsDb(stopTime);
-
-      isSyncCompleted = batch.length < TASK_FETCH_LIMIT;
-      stopTime = batch.filter((t) => t.stopDate).last()?.stopDate;
-
-      taskRecords.push(...batch);
-      console.debug(
-        `[Things Logbook] fetched ${batch.length} tasks from sqlite db`
-      );
-    }
-  } catch (err) {
-    console.error("[Things Logbook] Failed to query the Things SQLite DB", err);
-    throw new ThingsSQLiteSyncError("fetch Tasks failed");
-  }
-
-  return taskRecords;
-}
-
-export async function getChecklistItemsFromThingsLogbook(
-  latestSyncTime: number
-): Promise<IChecklistItemRecord[]> {
-  const checklistItems: IChecklistItemRecord[] = [];
-  let isSyncCompleted = false;
-  let stopTime = latestSyncTime;
-
-  try {
-    while (!isSyncCompleted) {
-      console.debug(
-        "[Things Logbook] fetching checklist items from sqlite db..."
-      );
-
-      const batch = await getChecklistItemsThingsDb(stopTime);
-
-      isSyncCompleted = batch.length < TASK_FETCH_LIMIT;
-      stopTime = batch.filter((t) => t.stopDate).last()?.stopDate;
-
-      checklistItems.push(...batch);
-      console.debug(
-        `[Things Logbook] fetched ${batch.length} checklist items from sqlite db`
-      );
-    }
-  } catch (err) {
-    console.error("[Things Logbook] Failed to query the Things SQLite DB", err);
-    throw new ThingsSQLiteSyncError("fetch Subtasks failed");
-  }
-
-  return checklistItems;
+  return buildTasks(taskRows, checklistRows);
 }

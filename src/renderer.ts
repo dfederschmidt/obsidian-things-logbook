@@ -13,10 +13,10 @@ export class LogbookRenderer {
     this.renderTask = this.renderTask.bind(this);
   }
 
-  renderTask(task: ITask): string {
+  renderTask(task: ITask, includeChecklist: boolean): string {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const vault = this.app.vault as any;
-    const tab = getTab(vault.getConfig("useTab"), vault.getConfig("tabSize"));
+    const tab = getTab(vault.getConfig("useTab"), Math.max(2, vault.getConfig("tabSize") || 4));
     const prefix = this.settings.tagPrefix;
 
     const tags = task.tags
@@ -25,41 +25,55 @@ export class LogbookRenderer {
       .map((tag) => `#${prefix}${tag}`)
       .join(" ");
 
-    const taskTitle = `[${task.title}](things:///show?id=${task.uuid}) ${tags}`.trimEnd()
+    const title = task.title.replace(/[\r\n]+/g, " ").replace(/[\\[\]]/g, "\\$&");
+    const taskTitle = `[${title}](things:///show?id=${encodeURIComponent(task.uuid)}) ${tags}`.trimEnd();
 
     const notes = this.settings.doesSyncNoteBody
       ? String(task.notes || "")
         .trimEnd()
-        .split("\n")
+        .split(/\r\n?|\n/)
         .filter((line) => !!line)
         .map((noteLine) => `${tab}${noteLine}`)
-      : ""
+      : [];
 
     return [
       `- [${task.cancelled ? this.settings.canceledMark : 'x'}] ${taskTitle}`,
       ...notes,
-      ...task.subtasks.map(
+      ...(includeChecklist ? task.subtasks : []).map(
         (subtask: ISubTask) =>
-          `${tab}- [${subtask.completed ? "x" : " "}] ${subtask.title}`
+          `${tab}- [${subtask.completed ? "x" : " "}] ${subtask.title.replace(/[\r\n]+/g, " ")}`
       ),
     ]
       .filter((line) => !!line)
       .join("\n");
   }
 
-  public render(tasks: ITask[]): string {
+  public render(tasks: ITask[], includeChecklist = true): string {
     const { sectionHeading, doesSyncProject, doesAddNewlineBeforeHeadings } = this.settings;
     const headings = groupBy<ITask>(tasks, (task) => task.area || (doesSyncProject ? task.project : "") || "");
     const headingLevel = getHeadingLevel(sectionHeading);
 
-    const output = [sectionHeading];
-    Object.entries(headings).map(([heading, tasks]) => {
+    const output: string[] = [];
+    for (const [heading, group] of Object.entries<ITask[]>(headings)) {
       if (heading !== "") {
-        output.push(toHeading(heading, headingLevel + 1, doesAddNewlineBeforeHeadings));
+        const label = heading.replace(/[\r\n]+/g, " ");
+        output.push(toHeading(label, headingLevel + 1, doesAddNewlineBeforeHeadings));
       }
-      output.push(...tasks.map(this.renderTask));
-    });
+      output.push(...group.map((task) => this.renderTask(task, includeChecklist)));
+    }
 
     return output.join("\n");
+  }
+
+  matchesLegacyExport(section: string, tasks: ITask[]): boolean {
+    const ids = new Set(
+      [...section.matchAll(/^- \[[^\r\n]\] .*?\(things:\/\/\/show\?id=([^\s)]+)\)/gm)]
+        .map((match) => match[1])
+    );
+    const matching = tasks.filter((task) => ids.has(encodeURIComponent(task.uuid)));
+    return matching.length > 0 && (
+      section === this.render(matching).trim() ||
+      section === this.render(matching, false).trim()
+    );
   }
 }
